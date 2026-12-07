@@ -1,7 +1,8 @@
-"""ComfyUI must not replay submissions with an unknown outcome (#146034)."""
+"""ComfyUI submission retries and streamed output downloads."""
 
 import http.server
 import importlib
+import os
 import socket
 import sys
 import threading
@@ -180,3 +181,59 @@ def test_rate_limited_receipt_does_not_replay_accepted_submission(transport, mon
 
     assert (result.status, result.url) == (429, f"{base}/receipt")
     assert seen["posts"] == 1
+
+
+@pytest.mark.parametrize("failure", ["http", "interrupted"])
+@pytest.mark.parametrize("existing", [True, False])
+def test_failed_output_download_preserves_directory(transport, monkeypatch, tmp_path, failure, existing):
+    common, runner, _ = transport
+    directory = tmp_path / "downloads"
+    directory.mkdir()
+    output = directory / "render.png"
+    if existing:
+        output.write_bytes(b"previous render")
+
+    def interrupted(method, url, *, sink, **kwargs):
+        sink.write_bytes(b"partial response")
+        if failure == "http":
+            return common.HTTPResponse(status=404, headers={}, body=b"", url=url)
+        raise ConnectionError("stream interrupted")
+
+    monkeypatch.setattr(runner, "http_request", interrupted)
+    with pytest.raises(runner.WorkflowRunError if failure == "http" else ConnectionError):
+        runner.ComfyRunner().download_output(
+            filename=output.name, subfolder="", file_type="output", output_dir=directory, overwrite=True,
+        )
+
+    assert list(directory.iterdir()) == ([output] if existing else [])
+    if existing:
+        assert output.read_bytes() == b"previous render"
+
+
+@pytest.mark.parametrize("overwrite", [True, False])
+def test_completed_output_download_respects_overwrite(transport, monkeypatch, tmp_path, overwrite):
+    common, runner, _ = transport
+    directory = tmp_path / "downloads"
+    directory.mkdir()
+    output = directory / "render.png"
+    if overwrite:
+        output.write_bytes(b"previous render")
+        output.chmod(0o600)
+
+    def complete(method, url, *, sink, **kwargs):
+        if not overwrite:
+            # Another job finishes with this filename during our transfer.
+            output.write_bytes(b"previous render")
+        sink.write_bytes(b"new render")
+        return common.HTTPResponse(status=200, headers={}, body=b"", url=url)
+
+    monkeypatch.setattr(runner, "http_request", complete)
+    result = runner.ComfyRunner().download_output(
+        filename=output.name, subfolder="", file_type="output", output_dir=directory, overwrite=overwrite,
+    )
+    assert result.name == ("render.png" if overwrite else "render_1.png")
+    assert result.read_bytes() == b"new render"
+    if overwrite and os.name == "posix":
+        assert output.stat().st_mode & 0o777 == 0o600
+    if not overwrite:
+        assert output.read_bytes() == b"previous render"

@@ -52,6 +52,7 @@ import argparse
 import copy
 import json
 import sys
+import tempfile
 import time
 from pathlib import Path
 from typing import Any
@@ -85,6 +86,29 @@ class WorkflowRunError(Exception):
         d = {"status": self.status, "error": self.message}
         d.update(self.details)
         return d
+
+
+def _publish_download(staged: Path, target: Path, overwrite: bool) -> Path:
+    if overwrite:
+        if target.is_file():
+            staged.chmod(target.stat().st_mode & 0o777)
+        return staged.replace(target)
+
+    # Reserve the first free name, including when two jobs finish together.
+    candidate = target
+    index = 0
+    while True:
+        try:
+            candidate.touch(exist_ok=False)
+            break
+        except FileExistsError:
+            index += 1
+            candidate = target.with_name(f"{target.stem}_{index}{target.suffix}")
+    try:
+        return staged.replace(candidate)
+    except OSError:
+        candidate.unlink(missing_ok=True)
+        raise
 
 
 class ComfyRunner:
@@ -390,40 +414,22 @@ class ComfyRunner:
         target_parts.append(filename)
         out_path = safe_path_join(output_dir, *target_parts)
 
-        if out_path.exists() and not overwrite:
-            stem, suffix = out_path.stem, out_path.suffix
-            i = 1
-            while True:
-                candidate = out_path.with_name(f"{stem}_{i}{suffix}")
-                if not candidate.exists():
-                    out_path = candidate
-                    break
-                i += 1
-
         out_path.parent.mkdir(parents=True, exist_ok=True)
-
-        # Stream download. Two-step for cloud: get the 302, then fetch signed URL
-        # so we don't accidentally send X-API-Key to the storage backend.
-        # The HTTP transport already strips X-API-Key on cross-host redirect
-        # via _strip_api_key_on_redirect, so a single follow_redirects=True call
-        # is safe AND simpler.
-        r = http_request(
-            "GET", url, headers=self.headers,
-            timeout=600, retries=3, follow_redirects=True,
-            stream=True, sink=out_path,
-        )
-        if r.status != 200:
-            try:
-                if out_path.exists():
-                    out_path.unlink()
-            except Exception:
-                pass
-            raise WorkflowRunError(
-                "download_failed",
-                f"Download of {filename} failed: HTTP {r.status}",
-                url=url,
+        # Stage on the destination filesystem so publishing a completed stream is a rename.
+        with tempfile.TemporaryDirectory(dir=out_path.parent) as staging_dir:
+            staged = Path(staging_dir) / "download"
+            r = http_request(
+                "GET", url, headers=self.headers,
+                timeout=600, retries=3, follow_redirects=True,
+                stream=True, sink=staged,
             )
-        return out_path
+            if r.status != 200:
+                raise WorkflowRunError(
+                    "download_failed",
+                    f"Download of {filename} failed: HTTP {r.status}",
+                    url=url,
+                )
+            return _publish_download(staged, out_path, overwrite)
 
     # ---------- queue / cancel ----------
     def cancel(self, prompt_id: str | None = None) -> bool:
